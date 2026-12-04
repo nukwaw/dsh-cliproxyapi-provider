@@ -17,6 +17,8 @@ window.__ModuleLoader__.load({
 
     // Mirrored from src/settings-contract.js: the browser bundle is a single
     // file with no relative imports, so the contract is restated literally.
+    // SETTINGS_NS is also the Host profile entry id the bundle patch inserts
+    // (`llm-cliproxyapi`); that id is the settings namespace since DSH 0.2.
     const SETTINGS_NS = 'llm-cliproxyapi'
     const BASE_URL_FIELD = 'baseURL'
     const SPEED_MODE_FIELD = 'speedMode'
@@ -36,6 +38,9 @@ window.__ModuleLoader__.load({
     // remote.session is declared because cordis checks service access against
     // the EXECUTING fiber: directoryFor reads ctx.remote.session internally,
     // and our slot inject callbacks run on this plugin's fiber.
+    // `configForms` is the settings domain's shared form service: DSH 0.2
+    // addresses every editable section by profile entry id, so this page reads
+    // and writes the CLIProxyAPI entry's own Config through it.
     const inject = [
       'slots',
       'locale',
@@ -43,8 +48,7 @@ window.__ModuleLoader__.load({
       'remote.credentials',
       'remote.llm',
       'remote.session',
-      'remote.settings',
-      'settingsScope',
+      'configForms',
       'modelDirectories',
     ]
 
@@ -84,6 +88,7 @@ window.__ModuleLoader__.load({
         baseRequired: 'Base URL is required.',
         baseInvalid: 'Base URL must be a valid HTTP or HTTPS URL.',
         noModels: 'CLIProxyAPI returned no usable models.',
+        notSaved: 'The settings change was rejected by DeepSeek Harness.',
         modelsLoading: 'Loading models…',
         speedIndicator: 'Speed: {value} (click to toggle)',
         modelsLabel: 'Models',
@@ -127,6 +132,7 @@ window.__ModuleLoader__.load({
         baseRequired: '请填写 Base URL。',
         baseInvalid: 'Base URL 必须是有效的 HTTP 或 HTTPS 地址。',
         noModels: 'CLIProxyAPI 未返回可用模型。',
+        notSaved: 'DeepSeek Harness 拒绝了这次设置修改。',
         modelsLoading: '正在加载模型…',
         speedIndicator: '速度：{value}（点击切换）',
         modelsLabel: '模型',
@@ -305,12 +311,13 @@ window.__ModuleLoader__.load({
 
     /**
      * Validate the draft against the live catalog, store the credential, then
-     * persist the namespace. The server plugin owns the route and syncs the
-     * catalog itself once baseURL lands; no profile handoff is needed.
+     * write the plugin entry's Config through its settings form. The Host
+     * commits these volatile fields live, and the server plugin owns the route
+     * and syncs the catalog itself once baseURL lands.
      * `preferences.models` is the model whitelist: an empty array serves the
      * whole catalog.
      */
-    async function installConfiguration(operations, baseURL, apiKey, preferences, messages) {
+    async function installConfiguration(form, operations, baseURL, apiKey, preferences, messages) {
       const credential = await operations.describeCredential(CREDENTIAL_REF)
       const discovered = await operations.discoverModels(SETTINGS_NS, {
         provider: PROVIDER,
@@ -320,19 +327,21 @@ window.__ModuleLoader__.load({
       })
       if (!discovered.length) throw new Error(messages.noModels)
       if (apiKey) await operations.storeCredential(CREDENTIAL_REF, apiKey)
-      await operations.mutateSettings(SETTINGS_NS, [
+      const accepted = await form.mutate([
         { op: 'set', path: [BASE_URL_FIELD], value: baseURL },
         { op: 'set', path: [SPEED_MODE_FIELD], value: preferences.speedMode },
         { op: 'set', path: [MODELS_FIELD], value: preferences.models ?? [] },
       ])
+      if (!accepted) throw new Error(messages.notSaved)
       return { discovered, hasCredential: Boolean(apiKey || credential?.configured) }
     }
 
-    async function removeConfiguration(operations) {
-      await operations.mutateSettings(SETTINGS_NS, [
+    async function removeConfiguration(form, messages) {
+      const accepted = await form.mutate([
         { op: 'unset', path: [BASE_URL_FIELD] },
         { op: 'unset', path: [MODELS_FIELD] },
       ])
+      if (!accepted) throw new Error(messages.notSaved)
     }
 
     function messagesOf(t) {
@@ -340,10 +349,11 @@ window.__ModuleLoader__.load({
         baseRequired: t('baseRequired'),
         baseInvalid: t('baseInvalid'),
         noModels: t('noModels'),
+        notSaved: t('notSaved'),
       }
     }
 
-    function SettingsSection({ operations, remote, preference, t }) {
+    function SettingsSection({ form, operations, remote, preference, t }) {
       const snapshot = useSyncExternalStore(preference.subscribe, preference.getSnapshot, preference.getSnapshot)
       const configured = typeof snapshot.baseURL === 'string' && snapshot.baseURL.length > 0
       const [baseURL, setBaseURL] = useState(DEFAULT_BASE_URL)
@@ -416,7 +426,7 @@ window.__ModuleLoader__.load({
         setFeedback({ text: '', error: false })
         try {
           validBaseURL(nextBaseURL, messages)
-          const result = await installConfiguration(operations, nextBaseURL, nextApiKey, { speedMode, models: modelFilter ?? [] }, messages)
+          const result = await installConfiguration(form, operations, nextBaseURL, nextApiKey, { speedMode, models: modelFilter ?? [] }, messages)
           setApiKey('')
           setFeedback({ text: t('saved') + ' ' + result.discovered.length + ' ' + t('modelsSynced'), error: false })
         } catch (error) {
@@ -434,7 +444,7 @@ window.__ModuleLoader__.load({
         setRemoving(true)
         setFeedback({ text: '', error: false })
         try {
-          await removeConfiguration(operations)
+          await removeConfiguration(form, messages)
           setFeedback({ text: t('removed'), error: false })
         } catch (error) {
           setFeedback({
@@ -602,17 +612,18 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Slim read/write handle over this plugin's settings namespace for the
-     * model picker: memoized so useSyncExternalStore never sees a fresh
-     * snapshot for an unchanged section.
+     * Slim read/write handle over the plugin entry's settings form for the
+     * composer chip: memoized so useSyncExternalStore never sees a fresh
+     * snapshot for an unchanged section. The form owns revision fencing, so
+     * writes never need to carry a revision themselves.
      */
-    function createPreference(scope, operations) {
+    function createPreference(form) {
       let cachedKey
       let cachedSnapshot
       return {
-        subscribe: (listener) => scope.subscribe(listener),
+        subscribe: (listener) => form.subscribe(listener),
         getSnapshot: () => {
-          const snap = scope.getSnapshot()
+          const snap = form.getSnapshot()
           const value = snap?.value ?? {}
           const models = Array.isArray(value?.[MODELS_FIELD])
             ? value[MODELS_FIELD].filter((id) => typeof id === 'string' && id.length > 0)
@@ -637,14 +648,11 @@ window.__ModuleLoader__.load({
           })
           return cachedSnapshot
         },
-        set: async (patch) => {
-          const revision = scope.getSnapshot()?.revision
-          await operations.mutateSettings(SETTINGS_NS, Object.entries(patch).map(([path, value]) => ({
-            op: 'set',
-            path: [path],
-            value,
-          })), revision)
-        },
+        set: async (patch) => form.mutate(Object.entries(patch).map(([path, value]) => ({
+          op: 'set',
+          path: [path],
+          value,
+        }))),
       }
     }
 
@@ -831,13 +839,6 @@ window.__ModuleLoader__.load({
           }
           return response.value
         },
-        mutateSettings: async (ns, ops, expectedRevision) => {
-          const response = await remote.settings.mutate(ns, ops, expectedRevision)
-          if (!response || !response.ok) {
-            throw new Error(response?.error?.message || 'Harness request failed')
-          }
-          return response.value
-        },
       }
     }
 
@@ -846,9 +847,6 @@ window.__ModuleLoader__.load({
       // are guaranteed present by the time apply runs. The built-in model
       // picker stays in place — only the speed state chip is added.
       const modelDirectories = ctx.get('modelDirectories')
-      console.info('[dsh-cliproxyapi] composer slots install', {
-        modelDirectories: modelDirectories !== undefined,
-      })
       if (modelDirectories === undefined) return
       // The composer-side speed state chip, rendered only for Fast-capable
       // CLIProxyAPI selections.
@@ -868,11 +866,12 @@ window.__ModuleLoader__.load({
     function apply(ctx) {
       const remote = ctx.remote
       const locale = ctx.locale
-      const settingsScope = ctx.settingsScope
       const t = locale.bind(SETTINGS_LOCALE_NS)
-      const scope = settingsScope.bind({ namespace: SETTINGS_NS })
+      // One shared form over the CLIProxyAPI Host entry: the section editor and
+      // the composer chip read the same values and write through the same queue.
+      const form = ctx.configForms.get(SETTINGS_NS)
       const operations = createOperations(remote)
-      const preference = createPreference(scope, operations)
+      const preference = createPreference(form)
 
       ctx.effect(
         () => locale.register(SETTINGS_LOCALE_NS, copy),
@@ -892,7 +891,7 @@ window.__ModuleLoader__.load({
         order: SETTINGS_SECTION_ORDER,
         label: () => t('tab'),
         locale: SETTINGS_LOCALE_NS,
-        inject: () => ({ operations, remote, preference, t }),
+        inject: () => ({ form, operations, remote, preference, t }),
       }, SettingsSection))
 
       installSpeedChip(ctx, preference, t)

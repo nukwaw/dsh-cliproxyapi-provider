@@ -31,8 +31,7 @@ test('client bundle registers a lifecycle-owned settings section', async () => {
     'remote.credentials',
     'remote.llm',
     'remote.session',
-    'remote.settings',
-    'settingsScope',
+    'configForms',
     'modelDirectories',
   ])
 
@@ -66,10 +65,13 @@ test('client bundle registers a lifecycle-owned settings section', async () => {
     subscribe() {
       return () => {}
     },
+    mutate() {
+      return Promise.resolve(true)
+    },
   }
-  const settingsScope = {
-    bind(spec) {
-      assert.deepEqual(spec, { namespace: 'llm-cliproxyapi' })
+  const configForms = {
+    get(namespace) {
+      assert.equal(namespace, 'llm-cliproxyapi')
       return scope
     },
   }
@@ -78,7 +80,7 @@ test('client bundle registers a lifecycle-owned settings section', async () => {
     remote: { $on() { return () => {} } },
     slots,
     locale,
-    settingsScope,
+    configForms,
     // ctx.inject is not exposed to dynamic client plugins; calling it must
     // fail loudly so the install flow never regresses to it.
     inject() { throw new Error('ctx.inject is not available to dynamic client plugins') },
@@ -136,7 +138,7 @@ test('client adds only the speed chip when directory services are present', asyn
       register() { return () => {} },
       bind() { return (key) => key },
     },
-    settingsScope: { bind() { return scope } },
+    configForms: { get() { return scope } },
     inject() { throw new Error('ctx.inject is not available to dynamic client plugins') },
     // In production the runner gates activation on the exported inject list,
     // so both services exist before apply runs.
@@ -170,21 +172,26 @@ test('client owns only its Settings section and keeps the configuration accessib
   assert.match(source, /conversation\.input\.right/)
   assert.doesNotMatch(source, /conversation\.input\.model/)
   assert.doesNotMatch(source, /settings\.plugins\.tab/)
-  assert.match(source, /ctx\.settingsScope/)
+  assert.match(source, /ctx\.configForms\.get/)
   assert.match(source, /slots\.inject\(SETTINGS_SLOT/)
-  assert.match(source, /expectedRevision/)
-  assert.match(source, /scope\.subscribe\(/)
+  assert.match(source, /form\.mutate\(/)
+  assert.match(source, /form\.subscribe\(/)
   assert.match(source, /remote\.\$on\('credentials\/reference-updated'/)
   assert.match(source, /role: 'status'/)
 })
 
-test('configuration validates the draft, stores the key, and writes the namespace', async () => {
+test('configuration validates the draft, stores the key, and writes the entry config', async () => {
   const plugin = await loadClientPlugin()
   let discoveryNs
   let discoveryRequest
   let stored
   let mutation
-  const ok = (value) => ({ ok: true, value })
+  const form = {
+    mutate: async (ops) => {
+      mutation = ops
+      return true
+    },
+  }
   const operations = {
     describeCredential: async (ref) => {
       assert.equal(ref, 'DSH_CLIPROXY_API_KEY')
@@ -198,13 +205,10 @@ test('configuration validates the draft, stores the key, and writes the namespac
       discoveryRequest = request
       return [{ id: 'gpt-5.6-sol', name: 'GPT 5.6 Sol' }]
     },
-    mutateSettings: async (ns, ops) => {
-      mutation = { ns, ops }
-      return ok({ ns, revision: 2 })
-    },
   }
-  const messages = { noModels: 'no models' }
+  const messages = { noModels: 'no models', notSaved: 'not saved' }
   const result = await plugin.installConfiguration(
+    form,
     operations,
     'http://127.0.0.1:8317/v1',
     'sk-new',
@@ -216,14 +220,11 @@ test('configuration validates the draft, stores the key, and writes the namespac
   assert.equal(discoveryRequest.baseURL, 'http://127.0.0.1:8317/v1')
   assert.equal(discoveryRequest.apiKey, 'sk-new')
   assert.deepEqual(stored, { ref: 'DSH_CLIPROXY_API_KEY', value: 'sk-new' })
-  assert.deepEqual(mutation, {
-    ns: 'llm-cliproxyapi',
-    ops: [
-      { op: 'set', path: ['baseURL'], value: 'http://127.0.0.1:8317/v1' },
-      { op: 'set', path: ['speedMode'], value: 'fast' },
-      { op: 'set', path: ['models'], value: ['gpt-5.6-sol'] },
-    ],
-  })
+  assert.deepEqual(mutation, [
+    { op: 'set', path: ['baseURL'], value: 'http://127.0.0.1:8317/v1' },
+    { op: 'set', path: ['speedMode'], value: 'fast' },
+    { op: 'set', path: ['models'], value: ['gpt-5.6-sol'] },
+  ])
   assert.equal(result.discovered.length, 1)
   assert.equal(result.hasCredential, true)
 })
@@ -231,37 +232,51 @@ test('configuration validates the draft, stores the key, and writes the namespac
 test('configuration refuses a server without usable models', async () => {
   const plugin = await loadClientPlugin()
   let mutated = false
+  const form = {
+    mutate: async () => {
+      mutated = true
+      return true
+    },
+  }
   await assert.rejects(
-    plugin.installConfiguration({
+    plugin.installConfiguration(form, {
       describeCredential: async () => ({ configured: false }),
       storeCredential: async () => {},
       discoverModels: async () => [],
-      mutateSettings: async () => {
-        mutated = true
-      },
-    }, 'http://127.0.0.1:8317/v1', '', { speedMode: 'standard' }, { noModels: 'no models' }),
+    }, 'http://127.0.0.1:8317/v1', '', { speedMode: 'standard' }, { noModels: 'no models', notSaved: 'not saved' }),
     /no models/,
   )
   assert.equal(mutated, false)
 })
 
+test('a rejected write reports that nothing was saved', async () => {
+  const plugin = await loadClientPlugin()
+  const form = { mutate: async () => false }
+  const operations = {
+    describeCredential: async () => ({ configured: false }),
+    storeCredential: async () => {},
+    discoverModels: async () => [{ id: 'gpt-5.6-sol' }],
+  }
+  await assert.rejects(
+    plugin.installConfiguration(form, operations, 'http://127.0.0.1:8317/v1', '', { speedMode: 'standard' }, { noModels: 'no models', notSaved: 'not saved' }),
+    /not saved/,
+  )
+})
+
 test('removing the configuration unsets the base URL', async () => {
   const plugin = await loadClientPlugin()
   const mutations = []
-  const operations = {
-    mutateSettings: async (ns, ops) => {
-      mutations.push({ ns, ops })
-      return { ns, revision: 8 }
+  const form = {
+    mutate: async (ops) => {
+      mutations.push(ops)
+      return true
     },
   }
-  await plugin.removeConfiguration(operations)
-  assert.deepEqual(mutations, [{
-    ns: 'llm-cliproxyapi',
-    ops: [
-      { op: 'unset', path: ['baseURL'] },
-      { op: 'unset', path: ['models'] },
-    ],
-  }])
+  await plugin.removeConfiguration(form, { notSaved: 'not saved' })
+  assert.deepEqual(mutations, [[
+    { op: 'unset', path: ['baseURL'] },
+    { op: 'unset', path: ['models'] },
+  ]])
 })
 
 test('fast mode support follows the predefined gpt family rule', async () => {
@@ -272,19 +287,19 @@ test('fast mode support follows the predefined gpt family rule', async () => {
   assert.equal(plugin.supportsFastMode(undefined), false)
 })
 
-test('preference snapshots memoize until the section changes', async () => {
+test('preference snapshots memoize until the entry config changes', async () => {
   const plugin = await loadClientPlugin()
   let snapshot = { status: 'ready', revision: 1, writable: true, value: { baseURL: 'http://x/v1', speedMode: 'fast' } }
-  const scope = {
+  const sets = []
+  const form = {
     getSnapshot: () => snapshot,
     subscribe: () => () => {},
-  }
-  const sets = []
-  const preference = plugin.createPreference(scope, {
-    mutateSettings: async (ns, ops, revision) => {
-      sets.push({ ns, ops, revision })
+    mutate: async (ops) => {
+      sets.push(ops)
+      return true
     },
-  })
+  }
+  const preference = plugin.createPreference(form)
   const first = preference.getSnapshot()
   assert.equal(preference.getSnapshot(), first)
   assert.equal(first.speedMode, 'fast')
@@ -294,9 +309,5 @@ test('preference snapshots memoize until the section changes', async () => {
   assert.notEqual(second, first)
   assert.equal(second.speedMode, 'standard')
   await preference.set({ speedMode: 'fast' })
-  assert.deepEqual(sets, [{
-    ns: 'llm-cliproxyapi',
-    ops: [{ op: 'set', path: ['speedMode'], value: 'fast' }],
-    revision: 2,
-  }])
+  assert.deepEqual(sets, [[{ op: 'set', path: ['speedMode'], value: 'fast' }]])
 })

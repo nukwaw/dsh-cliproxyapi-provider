@@ -1,6 +1,8 @@
 // Shared preference contract between the server plugin and the browser client.
-// The namespace owns everything the CLIProxyAPI route needs; the provider route
-// itself is served by this plugin's own adapter, not by an llm-pi-ai profile.
+// DSH 0.2 addresses an editable settings section by profile entry id, so the
+// namespace below is the Host entry id the bundle patch inserts; the fields are
+// volatile Config fields of this plugin, and the provider route itself is
+// served by this plugin's own adapter.
 
 export const SETTINGS_NAMESPACE = 'llm-cliproxyapi'
 

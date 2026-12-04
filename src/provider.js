@@ -132,7 +132,7 @@ function withWebSearchTool(payload, nativeFetch, routeLocalTools) {
  * 3. Page retrieval only moves upstream for the OpenAI/Codex hosted family
  *    (`browsing`), and only for reasoning models — the combination whose tool
  *    actions actually include open_page/find_in_page. Every other model keeps
- *    DSH web_fetch, which the plugin's fake-ip DNS tolerance keeps working.
+ *    DSH web_fetch, which the harness serves locally.
  */
 export function webRoutingOf(model, prefs) {
   const id = model?.id

@@ -1,16 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Context, Service } from '@deepseek-ai/cordis'
+import { createVolatile, updateVolatile } from '@deepseek-ai/cosmokit'
 import { CredentialProvider } from '@deepseek-ai/dsh-credentials'
 import { createAssistantMessage, createToolResultMessage, createUserMessage, LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { Config as PiAiConfig, apply as applyPiAi } from '@deepseek-ai/dsh-llm-pi-ai'
-import { SettingsProvider } from '@deepseek-ai/dsh-settings'
 import { Config, PLACEHOLDER_AUTHORIZATION, apply } from '../src/index.js'
 
-async function resolvedConfig(overrides = {}) {
-  const result = await Config['~standard'].validate(overrides)
-  assert.equal(result.issues, undefined)
-  return result.value
+/** Resolve the plugin Config into plain values plus the writable volatile references. */
+function resolvedConfig(overrides = {}) {
+  return Config(overrides)
 }
 
 const CATALOG_BODY = {
@@ -63,14 +62,37 @@ async function waitFor(predicate, timeoutMs = 2000) {
   }
 }
 
-async function startStack({ document, credential, pluginConfig, piAiProviders, catalogBody } = {}) {
-  const harness = createHarness(catalogBody)
-  if (document !== undefined) harness.document = document
+/**
+ * Function declarations of one Responses body. pi-ai 1.8 may place them in a
+ * leading `additional_tools` input item for installed-catalog models instead of
+ * the top-level `tools` field this plugin's hand-declared models use.
+ */
+function functionToolsOf(body) {
+  if (Array.isArray(body.tools)) return body.tools.filter((tool) => tool.type === 'function')
+  return body.input?.find((item) => item.type === 'additional_tools')?.tools ?? []
+}
 
-  class MemorySettings extends SettingsProvider {
-    writable = true
-    async load() { return structuredClone(harness.document) }
-    async persist(ns, section) { harness.document[ns] = structuredClone(section) }
+/**
+ * The message items of one Responses body, with the two spellings of the system
+ * slot normalized so a hand-declared route and an installed-catalog route can
+ * be compared on content alone.
+ */
+function promptItemsOf(body) {
+  return body.input
+    // Config-carrying items (declarations and effort changes) are transport
+    // details, not conversation content.
+    .filter((item) => item.type !== 'additional_tools' && item.type !== 'configuration_update')
+    .map((item) => item.role === 'system' ? { ...item, role: 'developer' } : item)
+}
+
+async function startStack({ credential, pluginConfig, piAiProviders, catalogBody } = {}) {
+  const harness = createHarness(catalogBody)
+
+  // The settings domain's only surface this plugin uses: it declares that the
+  // entry owns a custom page, so no auto-generated form is added for it.
+  class MemorySettings extends Service {
+    constructor(ctx) { super(ctx, 'settings') }
+    configure() { return () => {} }
   }
 
   class MemoryCredentials extends CredentialProvider {
@@ -93,17 +115,16 @@ async function startStack({ document, credential, pluginConfig, piAiProviders, c
     }
   }
 
-  // Minimal stand-in for dsh-web's registry seam: the provider maps the fake-ip
-  // resolver fix patches into and the search tier the routing diagnostics read.
+  // Minimal stand-in for dsh-web's provider list, which the routing diagnostics read.
   class MemoryWeb extends Service {
     constructor(ctx) {
       super(ctx, 'web')
-      this.fetchProviders = new Map()
-      this.searchProviders = new Map([['memory', {
-        id: 'memory',
-        available: () => true,
-        search: async () => ({ sources: [], truncated: false }),
-      }]])
+    }
+    listProviders() {
+      return {
+        search: [{ id: 'memory', title: 'memory' }],
+        fetch: [{ id: 'http', title: 'http' }],
+      }
     }
   }
 
@@ -111,21 +132,31 @@ async function startStack({ document, credential, pluginConfig, piAiProviders, c
   const fibers = [ctx.plugin(LlmRuntime), ctx.plugin(MemorySettings), ctx.plugin(MemoryCredentials), ctx.plugin(TimerService), ctx.plugin(MemoryWeb)]
   await Promise.all(fibers.map((fiber) => fiber.await()))
   if (piAiProviders !== undefined) {
-    const parsed = await PiAiConfig['~standard'].validate({ providers: piAiProviders })
-    assert.equal(parsed.issues, undefined)
-    fibers.push(ctx.plugin({ name: 'llm-pi-ai', inject: ['llm'], Config: PiAiConfig, apply: applyPiAi }, parsed.value))
+    // Raw config: the spec's own Config schema resolves it, as Loader does.
+    fibers.push(ctx.plugin({ name: 'llm-pi-ai', inject: ['llm'], Config: PiAiConfig, apply: applyPiAi }, { providers: piAiProviders }))
     await fibers.at(-1).await()
   }
+  // A resolved Config carries the writable volatile references the settings
+  // page would update; passing it without a spec Config keeps them ours.
+  const config = resolvedConfig({ retryInitialMs: 10, retryMaxMs: 20, ...pluginConfig })
   fibers.push(ctx.plugin({
     name: 'llm-cliproxyapi',
-    inject: ['settings', 'credentials', 'llm', 'timer', 'web'],
-    Config,
+    inject: ['settings', 'credentials', 'llm', 'timer'],
     apply,
-  }, await resolvedConfig({ retryInitialMs: 10, retryMaxMs: 20, ...pluginConfig })))
+  }, config))
   await fibers.at(-1).await()
+
+  /** Commit one live settings edit and notify the plugin the way Loader does. */
+  const setConfig = async (patch) => {
+    for (const [key, value] of Object.entries(patch)) updateVolatile(config[key], createVolatile(value))
+    ctx.emit('loader/volatile-update', Object.keys(patch).map((key) => [key]))
+  }
+
   return {
     ctx,
     harness,
+    config,
+    setConfig,
     async dispose() {
       harness.restore()
       for (const fiber of fibers.reverse()) await fiber.dispose().catch(() => {})
@@ -133,14 +164,27 @@ async function startStack({ document, credential, pluginConfig, piAiProviders, c
   }
 }
 
+test('the editable preferences are volatile Config fields with defaults', () => {
+  const config = Config({})
+  assert.equal(config.baseURL.get(), '')
+  assert.equal(config.speedMode.get(), 'standard')
+  assert.deepEqual(config.models.get(), [])
+  // Static knobs stay ordinary values: only the settings page edits them live.
+  assert.equal(typeof config.fetchTimeoutMs, 'number')
+  const edited = Config({ baseURL: 'http://127.0.0.1:8317/v1', speedMode: 'fast', models: ['gpt-5.6-sol'] })
+  assert.equal(edited.baseURL.get(), 'http://127.0.0.1:8317/v1')
+  assert.equal(edited.speedMode.get(), 'fast')
+  assert.deepEqual(edited.models.get(), ['gpt-5.6-sol'])
+})
+
 test('stays dormant until a baseURL is configured, then owns the route', async () => {
   const stack = await startStack()
   try {
-    const { ctx, harness } = stack
+    const { ctx, harness, setConfig } = stack
     assert.equal(ctx.llm.listProviders().some((provider) => provider.id === 'CLIProxyAPI'), false)
     assert.equal(harness.requests.length, 0)
 
-    await ctx.settings.mutate('llm-cliproxyapi', [{ op: 'set', path: ['baseURL'], value: 'http://127.0.0.1:8317/v1' }])
+    await setConfig({ baseURL: 'http://127.0.0.1:8317/v1' })
     await waitFor(() => ctx.llm.listProviders().some((provider) => provider.id === 'CLIProxyAPI'))
 
     const models = await ctx.llm.listModels('CLIProxyAPI')
@@ -154,59 +198,46 @@ test('stays dormant until a baseURL is configured, then owns the route', async (
   }
 })
 
-for (const legacyRoute of [false, true]) {
-  test(`Remove unpublishes only the route it owns (legacy=${legacyRoute})`, async () => {
-    const profile = {
-      api: 'openai-responses', baseURL: 'http://127.0.0.1:8317/v1',
-      models: [{ id: 'gpt-5.6-sol', contextWindow: 272000, maxTokens: 128000 }],
-    }
-    const stack = await startStack({
-      piAiProviders: { openai: profile },
-      // Legacy installs persisted this route in user settings, not composition
-      // defaults (unsetting an override must not uncover a base-config route).
-      document: legacyRoute ? { 'llm-pi-ai': { providers: { CLIProxyAPI: profile } } } : undefined,
-    })
-    try {
-      const { ctx } = stack
-      await ctx.settings.mutate('llm-cliproxyapi', [{ op: 'set', path: ['baseURL'], value: profile.baseURL }])
-      await waitFor(() => ctx.llm.listProviders().some((provider) => provider.id === 'CLIProxyAPI'))
-      await ctx.settings.mutate('llm-cliproxyapi', [
-        { op: 'unset', path: ['baseURL'] },
-        { op: 'unset', path: ['models'] },
-      ])
-      await waitFor(() => ctx.llm.listProviders().some((provider) => provider.id === 'CLIProxyAPI') === legacyRoute)
-      assert.equal(ctx.llm.listProviders().some((provider) => provider.id === 'openai'), true)
-      if (legacyRoute) {
-        // This is a live second configuration, not stale model-picker cache.
-        assert.equal((await ctx.llm.listModels('CLIProxyAPI')).length, 1)
-        await ctx.settings.mutate('llm-pi-ai', [{ op: 'unset', path: ['providers', 'CLIProxyAPI'] }])
-        await waitFor(() => !ctx.llm.listProviders().some((provider) => provider.id === 'CLIProxyAPI'))
-        assert.equal(ctx.llm.listProviders().some((provider) => provider.id === 'openai'), true)
-      }
-    } finally {
-      await stack.dispose()
-    }
+test('removing the connection unpublishes only the route this plugin owns', async () => {
+  const stack = await startStack({
+    piAiProviders: {
+      openai: {
+        api: 'openai-responses', baseURL: 'http://127.0.0.1:8317/v1',
+        models: [{ id: 'gpt-5.6-sol', contextWindow: 272000, maxTokens: 128000 }],
+      },
+    },
   })
-}
+  try {
+    const { ctx, setConfig } = stack
+    await setConfig({ baseURL: 'http://127.0.0.1:8317/v1' })
+    await waitFor(() => ctx.llm.listProviders().some((provider) => provider.id === 'CLIProxyAPI'))
+    // Clearing the connection is a live edit: the route leaves without a restart.
+    await setConfig({ baseURL: '', models: [] })
+    await waitFor(() => !ctx.llm.listProviders().some((provider) => provider.id === 'CLIProxyAPI'))
+    assert.equal(ctx.llm.listProviders().some((provider) => provider.id === 'openai'), true)
+  } finally {
+    await stack.dispose()
+  }
+})
 
 test('the model whitelist narrows the served catalog without a refetch', async () => {
   const stack = await startStack()
   try {
-    const { ctx, harness } = stack
-    await ctx.settings.mutate('llm-cliproxyapi', [{ op: 'set', path: ['baseURL'], value: 'http://127.0.0.1:8317/v1' }])
+    const { ctx, harness, setConfig } = stack
+    await setConfig({ baseURL: 'http://127.0.0.1:8317/v1' })
     await waitFor(() => ctx.llm.listProviders().some((provider) => provider.id === 'CLIProxyAPI'))
     assert.deepEqual((await ctx.llm.listModels('CLIProxyAPI')).map((model) => model.id), ['gpt-5.6-sol', 'kimi-for-coding'])
     const catalogFetches = harness.requests.filter((request) => request.url.includes('/models?')).length
 
     // The whitelist applies on the next adapter operation — no catalog round-trip.
-    await ctx.settings.mutate('llm-cliproxyapi', [{ op: 'set', path: ['models'], value: ['kimi-for-coding'] }])
+    await setConfig({ models: ['kimi-for-coding'] })
     assert.deepEqual((await ctx.llm.listModels('CLIProxyAPI')).map((model) => model.id), ['kimi-for-coding'])
     assert.equal(harness.requests.filter((request) => request.url.includes('/models?')).length, catalogFetches)
 
     // Stale ids simply match nothing; clearing restores the whole catalog.
-    await ctx.settings.mutate('llm-cliproxyapi', [{ op: 'set', path: ['models'], value: ['gone-model'] }])
+    await setConfig({ models: ['gone-model'] })
     assert.deepEqual(await ctx.llm.listModels('CLIProxyAPI'), [])
-    await ctx.settings.mutate('llm-cliproxyapi', [{ op: 'set', path: ['models'], value: [] }])
+    await setConfig({ models: [] })
     assert.deepEqual((await ctx.llm.listModels('CLIProxyAPI')).map((model) => model.id), ['gpt-5.6-sol', 'kimi-for-coding'])
   } finally {
     await stack.dispose()
@@ -216,8 +247,8 @@ test('the model whitelist narrows the served catalog without a refetch', async (
 test('streams through the plugin adapter with the placeholder when keyless', async () => {
   const stack = await startStack()
   try {
-    const { ctx, harness } = stack
-    await ctx.settings.mutate('llm-cliproxyapi', [{ op: 'set', path: ['baseURL'], value: 'http://127.0.0.1:8317/v1' }])
+    const { ctx, harness, setConfig } = stack
+    await setConfig({ baseURL: 'http://127.0.0.1:8317/v1' })
     await waitFor(() => ctx.llm.listProviders().some((provider) => provider.id === 'CLIProxyAPI'))
 
     const chunks = []
@@ -241,11 +272,8 @@ test('streams through the plugin adapter with the placeholder when keyless', asy
 test('fast mode sends service_tier priority only to catalog-flagged models', async () => {
   const stack = await startStack()
   try {
-    const { ctx, harness } = stack
-    await ctx.settings.mutate('llm-cliproxyapi', [
-      { op: 'set', path: ['baseURL'], value: 'http://127.0.0.1:8317/v1' },
-      { op: 'set', path: ['speedMode'], value: 'fast' },
-    ])
+    const { ctx, harness, setConfig } = stack
+    await setConfig({ baseURL: 'http://127.0.0.1:8317/v1', speedMode: 'fast' })
     await waitFor(() => ctx.llm.listProviders().some((provider) => provider.id === 'CLIProxyAPI'))
 
     const streamOnce = async (model) => {
@@ -280,8 +308,8 @@ test('an upstream-declared unsupported model keeps the local web tools', async (
     { slug: 'gpt-5.5', display_name: 'GPT 5.5', supports_search_tool: true, cpa_capabilities: { web_search: false } },
   ] } })
   try {
-    const { ctx, harness } = stack
-    await ctx.settings.mutate('llm-cliproxyapi', [{ op: 'set', path: ['baseURL'], value: 'http://127.0.0.1:8317/v1' }])
+    const { ctx, harness, setConfig } = stack
+    await setConfig({ baseURL: 'http://127.0.0.1:8317/v1' })
     await waitFor(() => ctx.llm.listProviders().some((provider) => provider.id === 'CLIProxyAPI'))
     const tools = [{
       name: 'web_search', description: 'Search the web using 1-4 queries.',
@@ -361,8 +389,8 @@ test('native browsing replaces local web tools through prepared adapter dispatch
   const originalTools = structuredClone(tools)
   const originalHistory = structuredClone(history)
   try {
-    const { ctx, harness } = stack
-    await ctx.settings.mutate('llm-cliproxyapi', [{ op: 'set', path: ['baseURL'], value: 'http://127.0.0.1:8317/v1' }])
+    const { ctx, harness, setConfig } = stack
+    await setConfig({ baseURL: 'http://127.0.0.1:8317/v1' })
     await waitFor(() => ctx.llm.listProviders().some((provider) => provider.id === 'CLIProxyAPI'))
     const catalogFetches = harness.requests.filter((request) => request.url.includes('/models?')).length
     const capture = async (provider, targetModel, messages) => {
@@ -400,8 +428,9 @@ test('native browsing replaces local web tools through prepared adapter dispatch
     assert.deepEqual(searchOnly.tools.map((tool) => tool.type === 'function' ? tool.name : tool.type), ['web_fetch', 'bash', 'web_search'])
     assert.doesNotMatch(searchOnly.input[1].content, /open_page/)
     const otherProvider = await capture('openai', model, [user])
-    assert.deepEqual(otherProvider.tools.map((tool) => tool.name), ['web_search', 'web_fetch', 'bash'], 'the shared DSH tools and other providers must be unaffected')
-    assert.equal(otherProvider.input.length, 2)
+    assert.deepEqual(functionToolsOf(otherProvider).map((tool) => tool.name), ['web_search', 'web_fetch', 'bash'], 'the shared DSH tools and other providers must be unaffected')
+    assert.equal(otherProvider.tools?.some((tool) => tool.type === 'web_search') ?? false, false)
+    assert.equal(promptItemsOf(otherProvider).length, 2)
     assert.equal(harness.requests.filter((request) => request.url.includes('/models?')).length, catalogFetches)
     assert.deepEqual(tools, originalTools)
     assert.deepEqual(history, originalHistory)
@@ -413,8 +442,8 @@ test('native browsing replaces local web tools through prepared adapter dispatch
 test('a stored credential authenticates catalog and inference requests', async () => {
   const stack = await startStack({ credential: 'sk-live-test' })
   try {
-    const { ctx, harness } = stack
-    await ctx.settings.mutate('llm-cliproxyapi', [{ op: 'set', path: ['baseURL'], value: 'http://127.0.0.1:8317/v1' }])
+    const { ctx, harness, setConfig } = stack
+    await setConfig({ baseURL: 'http://127.0.0.1:8317/v1' })
     await waitFor(() => ctx.llm.listProviders().some((provider) => provider.id === 'CLIProxyAPI'))
     const chunks = []
     for await (const chunk of ctx.llm.stream({
@@ -497,8 +526,8 @@ test('bash optional arguments match builtin OpenAI on initial and tool-result tu
     createToolResultMessage({ callId, content: [{ type: 'text', text: '/workspace' }], isError: false }),
   ]
   try {
-    const { ctx, harness } = stack
-    await ctx.settings.mutate('llm-cliproxyapi', [{ op: 'set', path: ['baseURL'], value: 'http://127.0.0.1:8317/v1' }])
+    const { ctx, harness, setConfig } = stack
+    await setConfig({ baseURL: 'http://127.0.0.1:8317/v1' })
     await waitFor(() => ctx.llm.listProviders().some((provider) => provider.id === 'CLIProxyAPI'))
     const capture = async (provider, messages) => {
       const before = harness.requests.length
@@ -509,19 +538,19 @@ test('bash optional arguments match builtin OpenAI on initial and tool-result tu
     }
     for (const speedMode of ['standard', 'fast']) {
       {
-        await ctx.settings.mutate('llm-cliproxyapi', [{ op: 'set', path: ['speedMode'], value: speedMode }])
+        await setConfig({ speedMode })
         for (const followUp of [false, true]) {
           const builtin = await capture('openai', followUp ? history('openai') : [user])
           const custom = await capture('CLIProxyAPI', followUp ? history('CLIProxyAPI') : [user])
-          assert.equal(builtin.tools[0].strict, false)
+          const builtinTools = functionToolsOf(builtin)
+          assert.equal(builtinTools[0].strict, false)
           assert.equal(custom.reasoning.effort, 'high')
-          assert.deepEqual(custom.input, builtin.input, 'system instructions and tool history must survive unchanged')
-          assert.deepEqual(custom.tools.filter((tool) => tool.type === 'function'), builtin.tools, 'explicit strict:false must keep sandbox_permissions optional')
+          assert.deepEqual(promptItemsOf(custom), promptItemsOf(builtin), 'system instructions and tool history must survive unchanged')
+          assert.deepEqual(functionToolsOf(custom), builtinTools, 'explicit strict:false must keep sandbox_permissions optional')
           assert.deepEqual(custom.tools[0].parameters.required, ['command', 'description'])
-          const expected = structuredClone(builtin)
-          if (speedMode === 'fast') expected.service_tier = 'priority'
-          expected.tools.push({ type: 'web_search' })
-          assert.deepEqual(custom, expected)
+          assert.deepEqual(custom.tools.at(-1), { type: 'web_search' }, 'the catalog capability declares the native search tool')
+          if (speedMode === 'fast') assert.equal(custom.service_tier, 'priority')
+          else assert.equal(custom.service_tier, undefined)
         }
       }
     }
@@ -535,7 +564,7 @@ test('bash optional arguments match builtin OpenAI on initial and tool-result tu
 test('discovery serves draft validation from the catalog', async () => {
   const stack = await startStack()
   try {
-    const { ctx } = stack
+    const { ctx, setConfig } = stack
     const discovered = await ctx.llm.discoverModels('llm-cliproxyapi', {
       provider: 'CLIProxyAPI',
       baseURL: 'http://127.0.0.1:8317/v1',
@@ -550,35 +579,17 @@ test('discovery serves draft validation from the catalog', async () => {
   }
 })
 
-test('the fake-ip fix patches the registered fetch resolver without replacing the provider', async () => {
-  const stack = await startStack()
-  try {
-    const { ctx } = stack
-    const original = async () => [{ address: '93.184.216.34', family: 4 }]
-    const provider = { id: 'http', available: () => true, resolveAddresses: original, fetch: async () => ({ statusCode: 200 }) }
-    ctx.web.fetchProviders.set('http', provider)
-    // The plugin applied before this registration; its retry loop must still patch it.
-    await waitFor(() => provider.resolveAddresses !== original)
-    // Disposing the stack restores the stock resolver (cleanup order: plugin first).
-    await stack.dispose()
-    assert.equal(provider.resolveAddresses, original)
-    return
-  } finally {
-    await stack.dispose().catch(() => {})
-  }
-})
-
 test('catalog failures retry with backoff and leave the route unserved', async () => {
   const stack = await startStack()
   try {
-    const { ctx, harness } = stack
+    const { ctx, harness, setConfig } = stack
     harness.restore()
     let attempts = 0
     globalThis.fetch = async () => {
       attempts += 1
       return new Response('boom', { status: 500 })
     }
-    await ctx.settings.mutate('llm-cliproxyapi', [{ op: 'set', path: ['baseURL'], value: 'http://127.0.0.1:8317/v1' }])
+    await setConfig({ baseURL: 'http://127.0.0.1:8317/v1' })
     await waitFor(() => attempts >= 2)
     assert.equal(ctx.llm.listProviders().some((provider) => provider.id === 'CLIProxyAPI'), false)
   } finally {

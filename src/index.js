@@ -1,10 +1,9 @@
 import z from '@deepseek-ai/schemastery'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
-import { assertUsableApiKey } from '@deepseek-ai/dsh-llm'
+import { assertUsableApiKey, resolveImageAttachmentAccess, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
 import { catalogURL, readCodexCatalog } from './catalog.js'
 import { createCliProxyApiProvider, toPiModel, webRoutingOf } from './provider.js'
-import { installWebFetchFix } from './web-fetch-fix.js'
 import {
   BASE_URL_FIELD,
   DEFAULT_SPEED_MODE,
@@ -26,9 +25,21 @@ const NO_MODELS = new Set()
 export const PLACEHOLDER_AUTHORIZATION = 'Bearer dsh-cliproxyapi-no-key'
 
 export const name = 'llm-cliproxyapi'
-export const inject = ['settings', 'credentials', 'llm', 'timer', 'web']
+export const inject = ['settings', 'credentials', 'llm', 'timer']
 
+/**
+ * The connection preferences are volatile Config fields: the settings page
+ * writes this plugin entry's config, and Loader commits a changed value into
+ * the running reference without remounting the plugin. They live in Config
+ * rather than a separate settings section because DSH 0.2 addresses every
+ * editable section by profile entry id.
+ */
 export const Config = z.object({
+  [BASE_URL_FIELD]: z.string().default('').volatile(),
+  [SPEED_MODE_FIELD]: z.union([SPEED_MODE_STANDARD, SPEED_MODE_FAST])
+    .default(DEFAULT_SPEED_MODE)
+    .volatile(),
+  [MODELS_FIELD]: z.array(z.string()).default([]).volatile(),
   defaultContextWindow: z.number().step(1).min(1).default(262144),
   defaultMaxTokens: z.number().step(1).min(1).default(32768),
   defaultInput: z.array(z.union(['text', 'image'])).default(['text']),
@@ -45,8 +56,13 @@ export const Config = z.object({
 // default for a declared route must be complete here.
 const STREAM_IDLE_TIMEOUT_MS = 300000
 const MAX_REQUEST_IMAGE_BYTES = 20 * 1024 * 1024
+const MAX_REQUEST_IMAGES = 50
+const IMAGE_OFFLOAD_COUNT_QUANTUM = 10
 const REQUEST_IMAGE_PIXEL_BUDGET = 2048 * 2048
 const REQUEST_IMAGE_MAX_BYTES = 1024 * 1024
+// Agent recovery owns visible attempts; the registered route carries the
+// adapter's default policy so the retry layer never sees an unresolved route.
+const ROUTE_RETRY_POLICY = resolveRetryPolicy(undefined, 'llm-cliproxyapi: route retryPolicy')
 
 function headerKey(headers, expected) {
   const normalized = expected.toLowerCase()
@@ -129,23 +145,20 @@ async function fetchCatalog(request, config, signal) {
 
 /**
  * Describe the harness-side search tier that serves models the upstream cannot
- * search for. `ctx.web` exposes its registries the way the fetch fix already
- * reaches them, and a provider's `available()` is a local usability check by
- * contract, so this never touches the network.
+ * search for. The web seam only publishes registered provider identities, so
+ * this reports presence rather than probing a provider's usability, and it
+ * never touches the network.
  */
 function localSearchTier(ctx) {
-  const providers = ctx.web?.searchProviders
-  if (!(providers instanceof Map) || providers.size === 0) {
-    return 'no local search provider is registered, so those calls fail with WEB_PROVIDER_CREDENTIAL_MISSING'
+  let registered = 0
+  try {
+    registered = ctx.get('web')?.listProviders?.().search?.length ?? 0
+  } catch {
+    registered = 0
   }
-  for (const provider of providers.values()) {
-    try {
-      if (provider?.available?.() === true) return 'a local search provider is available'
-    } catch {
-      // A provider that throws from its usability probe is simply unusable.
-    }
-  }
-  return 'the registered local search provider reports unavailable (WEB_PROVIDER_UNAVAILABLE)'
+  return registered === 0
+    ? 'no local search provider is registered, so those calls fail with WEB_PROVIDER_CREDENTIAL_MISSING'
+    : 'a registered local search provider serves those calls'
 }
 
 /** pi-ai keeps nothing in this store: the route authenticates per request. */
@@ -162,16 +175,12 @@ const emptyAuthContext = Object.freeze({
 })
 
 export function apply(ctx, config) {
-  // Unconditional and model-independent: local web_fetch must keep working
-  // behind transparent-proxy fake-ip DNS for every model whose page retrieval
-  // is not routed upstream.
-  installWebFetchFix(ctx)
-
-  const settings = ctx.settings.register(SETTINGS_NAMESPACE, z.object({
-    [BASE_URL_FIELD]: z.string(),
-    [SPEED_MODE_FIELD]: z.union([SPEED_MODE_STANDARD, SPEED_MODE_FAST]).default(DEFAULT_SPEED_MODE),
-    [MODELS_FIELD]: z.array(z.string()).default([]),
-  }))
+  // The plugin owns a purpose-built settings page, so the Plugins page must
+  // not render a second, auto-generated form for the same entry.
+  ctx.effect(() => ctx.settings.configure({ auto: false }, ctx.fiber), 'llm-cliproxyapi: settings page policy')
+  // Editable sections are addressed by profile entry id; the client page and
+  // the model-discovery registration below both use this namespace.
+  const settingsNamespace = ctx.fiber?.entry?.options?.id ?? SETTINGS_NAMESPACE
 
   let catalog
   let catalogRevision = 0
@@ -181,11 +190,11 @@ export function apply(ctx, config) {
   let registration
   let registrationPending = false
 
-  const configuredBaseURL = () => normalizeBaseURL(settings.get()?.[BASE_URL_FIELD])
+  const configuredBaseURL = () => normalizeBaseURL(config[BASE_URL_FIELD].get())
 
   // Read lazily per dispatch: a preference change needs no profile rebuild.
   const preferences = () => ({
-    speedMode: normalizeSpeedMode(settings.get()?.[SPEED_MODE_FIELD]),
+    speedMode: normalizeSpeedMode(config[SPEED_MODE_FIELD].get()),
     fastModelIds: catalog?.fastModelIds ?? NO_MODELS,
     searchModelIds: catalog?.searchModelIds ?? NO_MODELS,
     browsingModelIds: catalog?.browsingModelIds ?? NO_MODELS,
@@ -215,7 +224,12 @@ export function apply(ctx, config) {
     // placeholder Authorization header when no request credential resolves.
     resolveApiKey: () => optionalApiKey(ctx),
     auth: Object.freeze({ credentials: emptyCredentialStore, authContext: emptyAuthContext }),
-    resolveAttachments: () => ctx.get?.('attachments'),
+    resolveAttachments: () => ctx.get('attachments'),
+    resolveImageAccess: (attachments, ref) => resolveImageAttachmentAccess(
+      attachments,
+      (hostPath) => ctx.get('fs')?.processPathFromHostPath(hostPath),
+      ref,
+    ),
     onReplayDegrade: ({ provider, model, reason }) => {
       ctx.logger.warn(`llm-cliproxyapi: unusable replay state on assistant history for route "${provider}/${model}"; sending that message as provider-neutral content (${reason})`)
     },
@@ -231,7 +245,7 @@ export function apply(ctx, config) {
     const headers = profileHeadersOf(config.headers, hasStoredKey)
     // The model whitelist needs no catalog refetch: it rides the profile key
     // so the next adapter operation rebuilds on the changed selection.
-    const filter = normalizeModelFilter(settings.get()?.[MODELS_FIELD])
+    const filter = normalizeModelFilter(config[MODELS_FIELD].get())
     const key = JSON.stringify([baseURL, catalogRevision, headers, filter])
     if (key === profileKey) return profileSnapshot
     const allowed = new Set(filter)
@@ -258,8 +272,11 @@ export function apply(ctx, config) {
       modelErrors: new Map(),
       streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
       maxRequestImageBytes: MAX_REQUEST_IMAGE_BYTES,
+      maxRequestImages: MAX_REQUEST_IMAGES,
+      imageOffloadCountQuantum: IMAGE_OFFLOAD_COUNT_QUANTUM,
       requestImagePixelBudget: REQUEST_IMAGE_PIXEL_BUDGET,
       requestImageMaxBytes: REQUEST_IMAGE_MAX_BYTES,
+      retryPolicy: ROUTE_RETRY_POLICY,
       // pi-ai owns prompt_cache_key and encrypted reasoning replay; explicit
       // values keep the proxy cache contract auditable. SSE avoids pooled
       // WebSocket reuse across credential changes.
@@ -293,7 +310,7 @@ export function apply(ctx, config) {
     if (registrationPending) ensureRegistration()
   })
 
-  ctx.llm.registerModelDiscovery(SETTINGS_NAMESPACE, (request, signal) => fetchCatalog({
+  ctx.llm.registerModelDiscovery(settingsNamespace, (request, signal) => fetchCatalog({
     baseURL: request.baseURL,
     resolveApiKey: () => optionalApiKey(ctx, request.apiKey),
   }, config, signal).then((result) => result.models))
@@ -386,10 +403,12 @@ export function apply(ctx, config) {
     }
   }
 
-  ctx.effect(() => settings.watch((next, prev) => {
-    // Preferences are read per dispatch; only a connection change resyncs.
-    if (normalizeBaseURL(next?.[BASE_URL_FIELD]) !== normalizeBaseURL(prev?.[BASE_URL_FIELD])) schedule()
-  }), 'llm-cliproxyapi: settings watch')
+  // Loader reports volatile-only config edits (the settings page's writes) with
+  // their changed paths. Preferences are read per dispatch and the model
+  // whitelist rides the profile key, so only a connection change resyncs.
+  ctx.on('loader/volatile-update', (paths) => {
+    if (paths.some((path) => path.length === 1 && path[0] === BASE_URL_FIELD)) schedule()
+  })
   ctx.on('credentials/reference-updated', (ref) => {
     if (ref === API_KEY_REF) schedule({ authOnly: true })
   })

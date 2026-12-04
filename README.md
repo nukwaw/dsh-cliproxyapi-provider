@@ -4,6 +4,8 @@ Adds a `CLIProxyAPI` model provider based on the OpenAI Responses API to DeepSee
 
 The plugin automatically retrieves the model list from CLIProxyAPI, so models do not need to be added or maintained manually.
 
+Requires DeepSeek Harness **0.2.2-rc.5** or a later 0.2.x release; the manifest declares that range as `engines.dsh`, which DSH uses to refuse a mismatched runtime before it mounts a plugin.
+
 ## Features
 
 - **Automatic model sync**: reads the catalog from CLIProxyAPI's Codex catalog endpoint (context windows, thinking levels) and refreshes it periodically.
@@ -60,7 +62,7 @@ Older proxies, and models the proxy publishes no metadata for, fall back to the 
 ### Troubleshooting
 
 - **`WEB_PROVIDER_CREDENTIAL_MISSING`** means the model called DSH's local `web_search`, which happens only when the catalog does not report native search for that model. Either the proxy has no verified native search for it (check the routing log line for that model) or it predates 7.3.1. With a native-capable model this should not happen; if it does, update the plugin and restart DSH Web.
-- **`WEB_BLOCKED_URL: ... resolves to a non-public IP address`** comes from the local HTTP fetcher's URL safety check. Proxy/VPN synthetic DNS (fake-ip) makes every proxied hostname resolve into the benchmark range (for example `198.18.0.205`), which the check rejects before the proxy client can intercept the connection. This plugin patches the registered fetch provider's resolver at load time — unconditionally and model-independently: stock validation (literals, NAT64, private/loopback/link-local blocks) still runs first, and only a rejection whose complete DNS answer set is fake-ip (`198.18.0.0/15`, the standard transparent-proxy pool) is released; any genuinely private answer keeps the original block. For other non-public setups, correct the DNS configuration or configure the user's HTTP(S) proxy in DSH's launch environment (`HTTPS_PROXY`/`HTTP_PROXY` or `ALL_PROXY`, with applicable `NO_PROXY` settings), then restart DSH. DSH uses proxy-side DNS on its supported proxied fetch path; it does not automatically read OS proxy settings or accept SOCKS/PAC URLs.
+- **Pages behind fake-ip DNS** are the harness's concern, not this plugin's: DSH 0.2's local HTTP fetch provider no longer rejects non-public destinations, so a transparent proxy that resolves every hostname into the `198.18.0.0/15` pool keeps working without a resolver patch. (Earlier plugin versions installed that patch themselves; it is gone because the hook it replaced no longer exists.) To route the fetch itself through a proxy, set `HTTPS_PROXY`/`HTTP_PROXY` or `ALL_PROXY`, with applicable `NO_PROXY` settings, in DSH's launch environment, then restart DSH. DSH does not read OS proxy settings or accept SOCKS/PAC URLs.
 
 Native web actions are not local DSH tool executions, so they need not appear as `web_search`/`web_fetch` tool cards. The routing instruction asks for direct source links because the current pi-ai adapter does not preserve structured native citation annotations.
 
@@ -81,6 +83,8 @@ The provider enables pi-ai's `compat.supportsStrictMode` capability so ordinary 
 The regression tests compare serialized requests against the built-in provider, including explicit High effort, optional bash arguments, and tool-result history. `scripts/probe-tool-strict.mjs` is a manual live A/B probe: it sends two small requests that differ only in the tool's `strict` field, prints the returned arguments, and **never executes the returned tool calls**. It uses `OPENAI_API_KEY` or `DSH_CLIPROXY_API_KEY`; `CPA_TEST_BASE_URL` and `CPA_TEST_MODEL` optionally override its endpoint and model. It is not run by `npm test`.
 
 ## Upgrade notes
+
+Starting with **0.7.0**, the plugin targets DeepSeek Harness 0.2. DSH now addresses an editable settings section by profile entry id and commits `volatile` Config fields without remounting the plugin, so the connection preferences (`baseURL`, `speedMode`, `models`) are fields of this plugin's own profile entry (`llm-cliproxyapi`) instead of a separate settings document section. The settings page and the composer speed chip look and behave as before; after upgrading, open **Settings → CLIProxyAPI**, confirm the API URL and key, and save once. A value from the old settings section is not migrated.
 
 Starting with **0.6.0**, web tool routing is automatic and the settings page no longer offers a **server-side web search** switch. An existing `webSearch` value in the settings document is simply ignored; models the catalog reports as search-capable now always use the native upstream tool.
 
