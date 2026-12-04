@@ -1,6 +1,6 @@
 {
   "name": "dsh-cliproxyapi-provider",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "GUI-configurable CLIProxyAPI Responses provider for DeepSeek Harness, with Fast mode and automatic web tool routing",
   "type": "module",
   "main": "./src/index.js",

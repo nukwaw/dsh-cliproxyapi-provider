@@ -30,7 +30,7 @@ npx @deepseek-ai/dsh web
 
 After opening Harness:
 
-1. Open **Settings** and choose **CLIProxyAPI** in the left navigation.
+1. Open the configuration page: either **Settings** in the sidebar and choose **CLIProxyAPI** in the left navigation, or **Plugins → dsh-cliproxyapi-provider**, whose page carries the same form directly.
 2. Enter the CLIProxyAPI **API URL**, for example
    `http://127.0.0.1:8317/v1`.
 3. Enter the **API key**. Leave it empty if the service does not require authentication.

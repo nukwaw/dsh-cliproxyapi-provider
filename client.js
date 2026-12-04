@@ -20,6 +20,9 @@ window.__ModuleLoader__.load({
     // SETTINGS_NS is also the Host profile entry id the bundle patch inserts
     // (`llm-cliproxyapi`); that id is the settings namespace since DSH 0.2.
     const SETTINGS_NS = 'llm-cliproxyapi'
+    // The bundle's package name, which keys its configuration on the Plugins
+    // page: the page's View for this plugin is where people look for settings.
+    const PACKAGE_NAME = 'dsh-cliproxyapi-provider'
     const BASE_URL_FIELD = 'baseURL'
     const SPEED_MODE_FIELD = 'speedMode'
     const SPEED_MODE_STANDARD = 'standard'
@@ -353,7 +356,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function SettingsSection({ form, operations, remote, preference, t }) {
+    function SettingsSection({ settingsForm, operations, remote, preference, t }) {
       const snapshot = useSyncExternalStore(preference.subscribe, preference.getSnapshot, preference.getSnapshot)
       const configured = typeof snapshot.baseURL === 'string' && snapshot.baseURL.length > 0
       const [baseURL, setBaseURL] = useState(DEFAULT_BASE_URL)
@@ -426,7 +429,7 @@ window.__ModuleLoader__.load({
         setFeedback({ text: '', error: false })
         try {
           validBaseURL(nextBaseURL, messages)
-          const result = await installConfiguration(form, operations, nextBaseURL, nextApiKey, { speedMode, models: modelFilter ?? [] }, messages)
+          const result = await installConfiguration(settingsForm, operations, nextBaseURL, nextApiKey, { speedMode, models: modelFilter ?? [] }, messages)
           setApiKey('')
           setFeedback({ text: t('saved') + ' ' + result.discovered.length + ' ' + t('modelsSynced'), error: false })
         } catch (error) {
@@ -444,7 +447,7 @@ window.__ModuleLoader__.load({
         setRemoving(true)
         setFeedback({ text: '', error: false })
         try {
-          await removeConfiguration(form, messages)
+          await removeConfiguration(settingsForm, messages)
           setFeedback({ text: t('removed'), error: false })
         } catch (error) {
           setFeedback({
@@ -885,13 +888,25 @@ window.__ModuleLoader__.load({
         return () => tag.remove()
       }, 'dsh-provider-cpa: picker style')
 
+      const injectPage = () => ({ settingsForm: form, operations, remote, preference, t })
+
       ctx.slots.inject(SETTINGS_SLOT, () => ctx.slots.register({
         name: SETTINGS_SLOT,
         id: SETTINGS_SECTION_ID,
         order: SETTINGS_SECTION_ORDER,
         label: () => t('tab'),
         locale: SETTINGS_LOCALE_NS,
-        inject: () => ({ form, operations, remote, preference, t }),
+        inject: injectPage,
+      }, SettingsSection))
+
+      // The same page on the plugin's own page under Plugins, which is where
+      // the entry's View button lands; `plugins.bundle.config` is keyed by the
+      // bundle's package name and renders the page body only.
+      ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
+        name: 'plugins.bundle.config',
+        key: PACKAGE_NAME,
+        locale: SETTINGS_LOCALE_NS,
+        inject: injectPage,
       }, SettingsSection))
 
       installSpeedChip(ctx, preference, t)

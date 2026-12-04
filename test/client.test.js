@@ -95,8 +95,8 @@ test('client bundle registers a lifecycle-owned settings section', async () => {
   // Dictionaries + picker style are lifecycle-owned; the factories are not
   // invoked by this mock (no DOM in Node).
   assert.equal(effects.length, 2)
-  assert.deepEqual(injections, ['settings.section'])
-  assert.equal(registrations.length, 1)
+  assert.deepEqual(injections, ['settings.section', 'plugins.bundle.config'])
+  assert.equal(registrations.length, 2)
   assert.equal(registrations[0].options.name, 'settings.section')
   assert.equal(registrations[0].options.id, 'cliproxyapi')
   assert.equal(registrations[0].options.order, 20)
@@ -104,6 +104,14 @@ test('client bundle registers a lifecycle-owned settings section', async () => {
   assert.equal(typeof registrations[0].options.label, 'function')
   assert.equal(typeof registrations[0].options.inject, 'function')
   assert.equal(typeof registrations[0].component, 'function')
+  // The same page renders on the plugin's own Plugins page, keyed by package.
+  assert.equal(registrations[1].options.name, 'plugins.bundle.config')
+  assert.equal(registrations[1].options.key, 'dsh-cliproxyapi-provider')
+  assert.equal(registrations[1].component, registrations[0].component)
+  // The injected seat is named apart from the Plugins page's own `form` prop.
+  const pageSeat = registrations[1].options.inject()
+  assert.equal(typeof pageSeat.settingsForm.mutate, 'function')
+  assert.equal('form' in pageSeat, false)
 })
 
 test('client adds only the speed chip when directory services are present', async () => {
@@ -173,6 +181,7 @@ test('client owns only its Settings section and keeps the configuration accessib
   assert.doesNotMatch(source, /conversation\.input\.model/)
   assert.doesNotMatch(source, /settings\.plugins\.tab/)
   assert.match(source, /ctx\.configForms\.get/)
+  assert.match(source, /plugins\.bundle\.config/)
   assert.match(source, /slots\.inject\(SETTINGS_SLOT/)
   assert.match(source, /form\.mutate\(/)
   assert.match(source, /form\.subscribe\(/)
