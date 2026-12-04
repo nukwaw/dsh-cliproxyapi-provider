@@ -17,6 +17,15 @@ import {
   normalizeSpeedMode,
 } from './settings-contract.js'
 
+// The connection preferences are volatile Config fields (see below), which a
+// schemastery older than 3.19 cannot express. A profile can still carry such a
+// copy beside this plugin, so fail with an actionable message instead of a
+// TypeError from inside the schema expression.
+if (typeof z.string().volatile !== 'function') {
+  throw new Error('llm-cliproxyapi: @deepseek-ai/schemastery >= 3.19 is required for volatile Config fields;'
+    + ' the installed copy is too old — update the plugin so its dependency is installed')
+}
+
 const MAX_CATALOG_BYTES = 4 * 1024 * 1024
 const API_KEY_REF = credentialRef('DSH_CLIPROXY_API_KEY')
 const PROVIDER = 'CLIProxyAPI'
